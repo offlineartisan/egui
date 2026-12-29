@@ -125,6 +125,27 @@ impl ColorImage {
             resolution,
             rgba.len()
         );
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        ))]
+        let pixels = {
+            let mut pixels = vec![Color32::TRANSPARENT; resolution[0] * resolution[1]];
+            premultiply_rgba_slice(rgba, &mut pixels);
+            pixels
+        };
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )))]
         let pixels = rgba
             .chunks_exact(4)
             .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
@@ -548,5 +569,338 @@ impl ImageDelta {
     /// If `false`, this is a partial (sub-region) update.
     pub fn is_whole(&self) -> bool {
         self.pos.is_none()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// SIMD RGBA premultiplication matching `Color32::from_rgba_unmultiplied` bit-for-bit.
+//
+// Each channel computes `p = val * alpha + 128; ((p + (p >> 8)) >> 8) as u8`,
+// which equals the exact rounded division `(2 * val * alpha + 255) / 510` for all
+// `val, alpha in 0..=255`. Setting the alpha lane's multiplicand to `255` via OR
+// preserves the alpha byte unchanged because `mul_frac_round(255, a) == a` for all `a`.
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn premultiply_rgba_slice(rgba: &[u8], out: &mut [Color32]) {
+    #[cfg(target_feature = "avx2")]
+    {
+        // SAFETY: Compiled with `target_feature = "avx2"`.
+        #[expect(unsafe_code)]
+        unsafe {
+            premul_slice_avx2(rgba, out);
+        }
+    }
+
+    #[cfg(not(target_feature = "avx2"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: We checked that the CPU supports AVX2 via `is_x86_feature_detected!`.
+            #[expect(unsafe_code)]
+            unsafe {
+                premul_slice_avx2(rgba, out);
+            }
+        } else {
+            // SAFETY: Compiled with `target_feature = "sse2"`.
+            #[expect(unsafe_code)]
+            unsafe {
+                premul_slice_sse2(rgba, out);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+fn premul_slice_avx2(rgba: &[u8], out: &mut [Color32]) {
+    use core::arch::x86_64::{
+        _mm_cvtsi128_si64, _mm_set_epi64x, _mm_srli_si128, _mm256_add_epi16,
+        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_mullo_epi16,
+        _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set_epi16,
+        _mm256_set1_epi16, _mm256_shufflehi_epi16, _mm256_shufflelo_epi16, _mm256_srli_epi16,
+    };
+
+    let alpha_255 = _mm256_set_epi16(255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0);
+    let round128 = _mm256_set1_epi16(128);
+
+    let (blocks, rem) = rgba.as_chunks::<32>();
+    let (out_blocks, out_rem) = out.as_chunks_mut::<8>();
+    for (src, dst) in core::iter::zip(blocks, out_blocks) {
+        let q0 = i64::from_ne_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]);
+        let q1 = i64::from_ne_bytes([
+            src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
+        ]);
+        let q2 = i64::from_ne_bytes([
+            src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
+        ]);
+        let q3 = i64::from_ne_bytes([
+            src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
+        ]);
+
+        // Zero-extend pixels 0..4 into `lo` and pixels 4..8 into `hi`.
+        let lo = _mm256_cvtepu8_epi16(_mm_set_epi64x(q1, q0));
+        let hi = _mm256_cvtepu8_epi16(_mm_set_epi64x(q3, q2));
+
+        // Broadcast each pixel's alpha lane (lane 3) across its R, G, B, A lanes.
+        let a_lo = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(lo));
+        let a_hi = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(hi));
+
+        // Force alpha lane multiplicand to 255 so `mul_frac_round(255, a) == a`.
+        let c_lo = _mm256_or_si256(lo, alpha_255);
+        let c_hi = _mm256_or_si256(hi, alpha_255);
+
+        let m_lo = _mm256_add_epi16(_mm256_mullo_epi16(c_lo, a_lo), round128);
+        let m_hi = _mm256_add_epi16(_mm256_mullo_epi16(c_hi, a_hi), round128);
+
+        let r_lo = _mm256_srli_epi16::<8>(_mm256_add_epi16(m_lo, _mm256_srli_epi16::<8>(m_lo)));
+        let r_hi = _mm256_srli_epi16::<8>(_mm256_add_epi16(m_hi, _mm256_srli_epi16::<8>(m_hi)));
+
+        // `packus` packs in-lane as [px0..2, px4..6 | px2..4, px6..8]; `0xD8` restores 0..8 order.
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(r_lo, r_hi));
+
+        let lo128 = _mm256_castsi256_si128(packed);
+        let hi128 = _mm256_extracti128_si256::<1>(packed);
+        let o0 = _mm_cvtsi128_si64(lo128).to_ne_bytes();
+        let o1 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(lo128)).to_ne_bytes();
+        let o2 = _mm_cvtsi128_si64(hi128).to_ne_bytes();
+        let o3 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(hi128)).to_ne_bytes();
+        *dst = [
+            Color32::from_rgba_premultiplied(o0[0], o0[1], o0[2], o0[3]),
+            Color32::from_rgba_premultiplied(o0[4], o0[5], o0[6], o0[7]),
+            Color32::from_rgba_premultiplied(o1[0], o1[1], o1[2], o1[3]),
+            Color32::from_rgba_premultiplied(o1[4], o1[5], o1[6], o1[7]),
+            Color32::from_rgba_premultiplied(o2[0], o2[1], o2[2], o2[3]),
+            Color32::from_rgba_premultiplied(o2[4], o2[5], o2[6], o2[7]),
+            Color32::from_rgba_premultiplied(o3[0], o3[1], o3[2], o3[3]),
+            Color32::from_rgba_premultiplied(o3[4], o3[5], o3[6], o3[7]),
+        ];
+    }
+
+    premul_slice_sse2(rem, out_rem);
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "sse2")]
+fn premul_slice_sse2(rgba: &[u8], out: &mut [Color32]) {
+    use core::arch::x86_64::{
+        _mm_add_epi16, _mm_cvtsi128_si64, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16,
+        _mm_set_epi16, _mm_set_epi64x, _mm_set1_epi16, _mm_setzero_si128, _mm_shufflehi_epi16,
+        _mm_shufflelo_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+
+    let zero = _mm_setzero_si128();
+    let alpha_255 = _mm_set_epi16(255, 0, 0, 0, 255, 0, 0, 0);
+    let round128 = _mm_set1_epi16(128);
+
+    let (blocks, rem) = rgba.as_chunks::<16>();
+    let (out_blocks, out_rem) = out.as_chunks_mut::<4>();
+    for (src, dst) in core::iter::zip(blocks, out_blocks) {
+        let bits = u128::from_ne_bytes(*src);
+        let v = _mm_set_epi64x((bits >> 64) as i64, bits as i64);
+
+        let p01 = _mm_unpacklo_epi8(v, zero);
+        let p23 = _mm_unpackhi_epi8(v, zero);
+
+        let a01 = _mm_shufflehi_epi16::<0xFF>(_mm_shufflelo_epi16::<0xFF>(p01));
+        let a23 = _mm_shufflehi_epi16::<0xFF>(_mm_shufflelo_epi16::<0xFF>(p23));
+
+        let c01 = _mm_or_si128(p01, alpha_255);
+        let c23 = _mm_or_si128(p23, alpha_255);
+
+        let m01 = _mm_add_epi16(_mm_mullo_epi16(c01, a01), round128);
+        let m23 = _mm_add_epi16(_mm_mullo_epi16(c23, a23), round128);
+
+        let r01 = _mm_srli_epi16::<8>(_mm_add_epi16(m01, _mm_srli_epi16::<8>(m01)));
+        let r23 = _mm_srli_epi16::<8>(_mm_add_epi16(m23, _mm_srli_epi16::<8>(m23)));
+
+        let packed = _mm_packus_epi16(r01, r23);
+
+        let o0 = _mm_cvtsi128_si64(packed).to_ne_bytes();
+        let o1 = _mm_cvtsi128_si64(_mm_srli_si128::<8>(packed)).to_ne_bytes();
+        *dst = [
+            Color32::from_rgba_premultiplied(o0[0], o0[1], o0[2], o0[3]),
+            Color32::from_rgba_premultiplied(o0[4], o0[5], o0[6], o0[7]),
+            Color32::from_rgba_premultiplied(o1[0], o1[1], o1[2], o1[3]),
+            Color32::from_rgba_premultiplied(o1[4], o1[5], o1[6], o1[7]),
+        ];
+    }
+
+    let (tail, _) = rem.as_chunks::<4>();
+    for (&[r, g, b, a], dst) in core::iter::zip(tail, out_rem) {
+        *dst = Color32::from_rgba_unmultiplied(r, g, b, a);
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn premultiply_rgba_slice(rgba: &[u8], out: &mut [Color32]) {
+    // SAFETY: Compiled with `target_feature = "neon"`.
+    #[expect(unsafe_code)]
+    unsafe {
+        premul_slice_neon(rgba, out);
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[target_feature(enable = "neon")]
+fn premul_slice_neon(rgba: &[u8], out: &mut [Color32]) {
+    use core::arch::aarch64::{
+        vaddq_u16, vcombine_u8, vcreate_u8, vdupq_n_u16, vdupq_n_u64, vget_high_u8, vget_lane_u64,
+        vget_low_u8, vmlaq_u16, vmovl_u8, vorrq_u16, vqtbl1q_u8, vreinterpret_u64_u8,
+        vreinterpretq_u16_u64, vshrn_n_u16, vshrq_n_u16,
+    };
+
+    let round128 = vdupq_n_u16(128);
+    // [0, 0, 0, 255, 0, 0, 0, 255] in u16x8 (little-endian).
+    let alpha_255 = vreinterpretq_u16_u64(vdupq_n_u64(0x00FF_0000_0000_0000));
+    let a_idx = vcombine_u8(
+        vcreate_u8(u64::from_ne_bytes([3, 3, 3, 3, 7, 7, 7, 7])),
+        vcreate_u8(u64::from_ne_bytes([11, 11, 11, 11, 15, 15, 15, 15])),
+    );
+
+    let (blocks, rem) = rgba.as_chunks::<16>();
+    let (out_blocks, out_rem) = out.as_chunks_mut::<4>();
+    for (src, dst) in core::iter::zip(blocks, out_blocks) {
+        let bits = u128::from_ne_bytes(*src);
+        let lo8 = vcreate_u8(bits as u64);
+        let hi8 = vcreate_u8((bits >> 64) as u64);
+        let v = vcombine_u8(lo8, hi8);
+        let a_bytes = vqtbl1q_u8(v, a_idx);
+
+        let p01 = vorrq_u16(vmovl_u8(lo8), alpha_255);
+        let p23 = vorrq_u16(vmovl_u8(hi8), alpha_255);
+        let a01 = vmovl_u8(vget_low_u8(a_bytes));
+        let a23 = vmovl_u8(vget_high_u8(a_bytes));
+
+        let m01 = vmlaq_u16(round128, p01, a01);
+        let m23 = vmlaq_u16(round128, p23, a23);
+
+        let r01 = vshrn_n_u16::<8>(vaddq_u16(m01, vshrq_n_u16::<8>(m01)));
+        let r23 = vshrn_n_u16::<8>(vaddq_u16(m23, vshrq_n_u16::<8>(m23)));
+
+        let o0 = vget_lane_u64::<0>(vreinterpret_u64_u8(r01)).to_ne_bytes();
+        let o1 = vget_lane_u64::<0>(vreinterpret_u64_u8(r23)).to_ne_bytes();
+        *dst = [
+            Color32::from_rgba_premultiplied(o0[0], o0[1], o0[2], o0[3]),
+            Color32::from_rgba_premultiplied(o0[4], o0[5], o0[6], o0[7]),
+            Color32::from_rgba_premultiplied(o1[0], o1[1], o1[2], o1[3]),
+            Color32::from_rgba_premultiplied(o1[4], o1[5], o1[6], o1[7]),
+        ];
+    }
+
+    let (tail, _) = rem.as_chunks::<4>();
+    for (&[r, g, b, a], dst) in core::iter::zip(tail, out_rem) {
+        *dst = Color32::from_rgba_unmultiplied(r, g, b, a);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_rgba_unmultiplied_exhaustive_pairs() {
+        // Test all 65,536 (channel, alpha) pairs across R, G, and B simultaneously.
+        let mut rgba = Vec::with_capacity(256 * 256 * 4);
+        for a in 0..=255u8 {
+            for v in 0..=255u8 {
+                rgba.extend_from_slice(&[v, v.wrapping_add(85), v.wrapping_add(170), a]);
+            }
+        }
+
+        let img = ColorImage::from_rgba_unmultiplied([256, 256], &rgba);
+        for (i, (src, &got)) in core::iter::zip(rgba.chunks_exact(4), img.pixels()).enumerate() {
+            let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
+            let expected = Color32::from_rgba_unmultiplied(r, g, b, a);
+            assert_eq!(got, expected, "mismatch at pixel {i} ({r}, {g}, {b}, {a})");
+
+            // Also verify against exact rounded integer division `(2*v*a + 255) / 510`.
+            let exact = |v: u8| ((2 * u32::from(v) * u32::from(a) + 255) / 510) as u8;
+            assert_eq!(
+                got,
+                Color32::from_rgba_premultiplied(exact(r), exact(g), exact(b), a),
+                "exact rounding mismatch at pixel {i} ({r}, {g}, {b}, {a})"
+            );
+        }
+    }
+
+    #[test]
+    fn from_rgba_unmultiplied_all_tail_lengths() {
+        // Cover every remainder modulo 8 and 4 up to 33 pixels (empty, 1..7, 8, 9..33).
+        let mut full = Vec::with_capacity(33 * 4);
+        for i in 0..33u8 {
+            let a = match i % 5 {
+                0 => 0,
+                1 => 255,
+                2 => 1,
+                3 => 128,
+                _ => 254,
+            };
+            full.extend_from_slice(&[
+                i.wrapping_mul(37),
+                i.wrapping_mul(73),
+                i.wrapping_mul(113),
+                a,
+            ]);
+        }
+
+        for len in 0..=33 {
+            let slice = &full[..len * 4];
+            let img = ColorImage::from_rgba_unmultiplied([len, 1], slice);
+            let expected: Vec<Color32> = slice
+                .chunks_exact(4)
+                .map(|p| Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+                .collect();
+            assert_eq!(
+                img.pixels(),
+                expected.as_slice(),
+                "tail mismatch for length {len}"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn premul_slice_sse2_matches_scalar_all_pairs_and_tails() {
+        // Directly exercise the SSE2 baseline even on AVX2-capable hosts.
+        let mut rgba = Vec::with_capacity(256 * 256 * 4);
+        for a in 0..=255u8 {
+            for v in 0..=255u8 {
+                rgba.extend_from_slice(&[v, v.wrapping_add(85), v.wrapping_add(170), a]);
+            }
+        }
+
+        let mut out = vec![Color32::TRANSPARENT; 256 * 256];
+        // SAFETY: Compiled with `target_feature = "sse2"`.
+        #[expect(unsafe_code)]
+        unsafe {
+            premul_slice_sse2(&rgba, &mut out);
+        }
+        for (i, (src, &got)) in core::iter::zip(rgba.chunks_exact(4), &out).enumerate() {
+            let expected = Color32::from_rgba_unmultiplied(src[0], src[1], src[2], src[3]);
+            assert_eq!(got, expected, "SSE2 mismatch at pixel {i}");
+        }
+
+        for len in 0..=17 {
+            let mut sub_out = vec![Color32::TRANSPARENT; len];
+            // SAFETY: Compiled with `target_feature = "sse2"`.
+            #[expect(unsafe_code)]
+            unsafe {
+                premul_slice_sse2(&rgba[..len * 4], &mut sub_out);
+            }
+            assert_eq!(
+                sub_out.as_slice(),
+                &out[..len],
+                "SSE2 tail mismatch for length {len}"
+            );
+        }
     }
 }
